@@ -20,6 +20,8 @@ _RIAL = re.compile(
     r"price_dollar_(rl|dt|sm|ex|soleymani)|price_[a-z]{3}|crypto-[\w-]+-irr)$"
 )
 _NOT_RIAL = re.compile(r"blubber|ratio|_buy$|_down$|_real$")
+_PROFILE_LINK = re.compile(r'href="profile/([^"]+)">(.*?)</a>', re.S)
+_EXCHANGE_COIN = re.compile(r"(?:^|_)irec\d*_")
 
 CATEGORIES = {
     "gold": ("91818", "rial"),
@@ -122,6 +124,76 @@ def _signed(cell: str, v: int | float | None) -> int | float | None:
     return -v if v is not None and 'class="low"' in cell else v
 
 
+async def _finder_items(parent_id: str | None) -> list[dict[str, Any]]:
+    body = await fetch(f"{API}/v1/market/finder/list", {"id": parent_id} if parent_id else None)
+    return body["response"]["items"]
+
+
+async def _table_page(category_ids: str, page: int, length: int) -> dict[str, Any]:
+    return await fetch(
+        f"{API}/v1/market/list-data",
+        {"category_ids": category_ids, "extra_data": 1, "lang": "fa", "page": page, "length": length},
+    )
+
+
+def _search_key(value: str) -> str:
+    return " ".join(value.casefold().replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ").split())
+
+
+async def _search_directory(query: str, scope: str, limit: int, live: dict[str, Any]) -> dict[str, Any]:
+    # shortcut: browse only the first 250 table rows, revisit if these groups outgrow that page
+    names: dict[str, str | None] = {}
+    if scope != "crypto":
+        ids = (
+            ",".join(cid for cid, unit in CATEGORIES.values() if unit == "rial")
+            if scope == "internal"
+            else "28076,6808"
+        )
+        body = await _table_page(ids, 1, 250)
+        for row in body["data"]:
+            if row and (link := _PROFILE_LINK.search(row[0])):
+                names[link[1]] = link[2].strip()
+    if scope != "internal":
+        folder = "28426" if scope == "crypto" else "major-currencies"
+        for item in await _finder_items(folder):
+            if item.get("type") == "link" and (symbol := item.get("symbol")):
+                names[symbol] = item["label"].strip()
+    if scope == "internal":
+        for symbol in live:
+            if (_unit(symbol) == "rial" and not symbol.startswith("crypto-")) or _EXCHANGE_COIN.search(symbol):
+                names.setdefault(symbol, None)
+
+    needle = _search_key(query)
+    ranked = []
+    for symbol, title in names.items():
+        terms = (_search_key(symbol), _search_key(title or ""))
+        if needle and any(needle in term for term in terms):
+            exact = needle in terms or (scope == "crypto" and symbol == f"crypto-{needle}")
+            ranked.append(
+                (
+                    not exact,
+                    {
+                        "symbol": symbol,
+                        "title": title,
+                        "title_en": None,
+                        "group": None,
+                        "slug": symbol if title else None,
+                    },
+                )
+            )
+    ranked.sort(key=lambda hit: hit[0])
+    return {
+        "total": len(ranked),
+        "matches": [item for _, item in ranked[:limit]],
+        "source": "market_directory",
+        "note": {
+            "internal": "Search index unavailable. Results cover up to 250 gold, coin and currency table rows plus live Iranian quote codes.",
+            "global": "Search index unavailable. Results cover up to 250 precious metal and energy table rows plus major currency pairs.",
+            "crypto": "Search index unavailable. Results cover titles and symbols from the published crypto directory.",
+        }[scope],
+    }
+
+
 @tool("Search symbols")
 async def tj_search_symbols(
     query: Annotated[
@@ -141,7 +213,10 @@ async def tj_search_symbols(
     raw = body["response"]["result"].get(
         {"internal": "markets.internal", "global": "markets.global", "crypto": "crypto"}[scope]
     )
-    hits = (json.loads(raw) if isinstance(raw, str) else raw or {}).get("hits", {})
+    index = json.loads(raw) if isinstance(raw, str) else raw
+    if index is False:
+        return await _search_directory(query, scope, limit, live)
+    hits = (index or {}).get("hits", {})
     out = []
     for h in hits.get("hits", [])[:limit]:
         s = h["_source"]
@@ -175,8 +250,7 @@ async def tj_list_categories(
     Pass a folder id to tj_category_table, or a 'link' item's symbol to tj_get_prices. Top level: 28064 gold,
     28066 coin, 28069 currency, 28426 crypto, 28048 precious metals, 28049 oil and energy, 28042 commodities.
     """
-    body = await fetch(f"{API}/v1/market/finder/list", {"id": parent_id} if parent_id else None)
-    items = body["response"]["items"]
+    items = await _finder_items(parent_id)
     return {
         "total": len(items),
         "items": [
@@ -209,14 +283,11 @@ async def tj_category_table(
     first, skip = divmod(offset, limit)
     data = []
     for page in (first + 1, first + 2)[: 2 if skip else 1]:
-        body = await fetch(
-            f"{API}/v1/market/list-data",
-            {"category_ids": cid, "extra_data": 1, "lang": "fa", "page": page, "length": limit},
-        )
+        body = await _table_page(cid, page, limit)
         data += body["data"]
     rows, row_units = [], []
     for r in data[skip : skip + limit]:
-        link = re.search(r'href="profile/([^"]+)">(.*?)</a>', r[0], re.S)
+        link = _PROFILE_LINK.search(r[0])
         d = _cells(r)
         t = re.sub(r"<[^>]+>", "", r[2])
         row = {
