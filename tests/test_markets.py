@@ -139,6 +139,16 @@ async def test_search_symbol_not_in_live_feed_is_the_slug(client, api):
     assert match["symbol"] == match["slug"] == "سکه-امامی-2"
 
 
+@pytest.mark.parametrize("quotes", [None, {}, {"current": []}])
+async def test_search_returns_index_slug_when_quotes_are_unavailable(client, api, quotes):
+    api["/v1/search"] = fixture("search_coin.json")
+    api["/ajax.json"] = (lambda request: httpx.Response(503)) if quotes is None else quotes
+    result = await client.call_tool("tj_search_symbols", {"query": "سکه امامی"})
+    assert not result.is_error
+    match = result.structured_content["matches"][0]
+    assert match["symbol"] == match["slug"] == "سکه-امامی-2"
+
+
 @pytest.mark.parametrize(
     ("scope", "query", "symbol"),
     [
@@ -150,9 +160,10 @@ async def test_search_symbol_not_in_live_feed_is_the_slug(client, api):
 )
 async def test_search_uses_public_market_directory_when_index_is_unavailable(client, api, scope, query, symbol):
     api["/v1/search"] = {"response": {"result": {"markets.internal": False, "markets.global": False, "crypto": False}}}
-    live = fixture("ajax.json")
-    live["current"]["market_irec_sell"] = live["current"]["sekee"]
-    api["/ajax.json"] = live
+    if scope == "internal":
+        live = fixture("ajax.json")
+        live["current"]["market_irec_sell"] = live["current"]["sekee"]
+        api["/ajax.json"] = live
 
     def table(request):
         links = (
@@ -172,6 +183,7 @@ async def test_search_uses_public_market_directory_when_index_is_unavailable(cli
     assert not result.is_error
     assert result.structured_content["matches"][0]["symbol"] == symbol
     assert result.structured_content["source"] == "market_directory"
+    assert any(request.url.path == "/ajax.json" for request in api.calls) == (scope == "internal")
 
 
 async def test_get_prices_falls_back_to_latest_history_row(client, api):
