@@ -187,7 +187,7 @@ async def _search_directory(query: str, scope: str, limit: int, live: dict[str, 
         "matches": [item for _, item in ranked[:limit]],
         "source": "market_directory",
         "note": {
-            "internal": "Search index unavailable. Results cover up to 250 gold, coin and currency table rows plus live Iranian quote codes.",
+            "internal": "Search index unavailable. Results cover up to 250 gold, coin and currency table rows plus available live Iranian quote codes.",
             "global": "Search index unavailable. Results cover up to 250 precious metal and energy table rows plus major currency pairs.",
             "crypto": "Search index unavailable. Results cover titles and symbols from the published crypto directory.",
         }[scope],
@@ -209,7 +209,11 @@ async def tj_search_symbols(
 
     Use when the symbol is unknown; pass a result's `symbol` to tj_get_prices or tj_price_history.
     """
-    body, live = await asyncio.gather(fetch(f"{API}/v1/search", {"q": query}), _live())
+    request = fetch(f"{API}/v1/search", {"q": query})
+    if scope == "internal":
+        body, live = await asyncio.gather(request, _search_quotes())
+    else:
+        body, live = await request, {}
     raw = body["response"]["result"].get(
         {"internal": "markets.internal", "global": "markets.global", "crypto": "crypto"}[scope]
     )
@@ -318,7 +322,18 @@ async def tj_category_table(
 
 
 async def _live() -> dict[str, dict[str, Any]]:
-    return (await fetch(f"{CALL}/ajax.json"))["current"]
+    body = await fetch(f"{CALL}/ajax.json")
+    current = body.get("current") if isinstance(body, dict) else None
+    if not isinstance(current, dict):
+        raise ApiError("TGJU returned no valid current quotes.")
+    return current
+
+
+async def _search_quotes() -> dict[str, dict[str, Any]]:
+    try:
+        return await _live()
+    except ApiError:
+        return {}
 
 
 def _price(symbol: str, q: dict[str, Any]) -> dict[str, Any]:
