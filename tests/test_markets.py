@@ -139,6 +139,41 @@ async def test_search_symbol_not_in_live_feed_is_the_slug(client, api):
     assert match["symbol"] == match["slug"] == "سکه-امامی-2"
 
 
+@pytest.mark.parametrize(
+    ("scope", "query", "symbol"),
+    [
+        ("internal", "سكه امامي", "sekee"),
+        ("internal", "irec", "market_irec_sell"),
+        ("global", "brent", "energy-brent-oil"),
+        ("crypto", "bitcoin", "crypto-bitcoin"),
+    ],
+)
+async def test_search_uses_public_market_directory_when_index_is_unavailable(client, api, scope, query, symbol):
+    api["/v1/search"] = {"response": {"result": {"markets.internal": False, "markets.global": False, "crypto": False}}}
+    live = fixture("ajax.json")
+    live["current"]["market_irec_sell"] = live["current"]["sekee"]
+    api["/ajax.json"] = live
+
+    def table(request):
+        links = (
+            ('<a href="profile/sekee">سکه امامی</a>',)
+            if "28068" in request.url.params["category_ids"]
+            else ('<a href="profile/energy-brent-oil">نفت برنت</a>',)
+        )
+        return httpx.Response(200, json={"data": [[link] for link in links]})
+
+    api["/v1/market/list-data"] = table
+    api["/v1/market/finder/list"] = (
+        {"response": {"items": [{"symbol": "crypto-bitcoin", "label": "بیت کوین", "type": "link"}]}}
+        if scope == "crypto"
+        else {"response": {"items": []}}
+    )
+    result = await client.call_tool("tj_search_symbols", {"query": query, "scope": scope, "limit": 1})
+    assert not result.is_error
+    assert result.structured_content["matches"][0]["symbol"] == symbol
+    assert result.structured_content["source"] == "market_directory"
+
+
 async def test_get_prices_falls_back_to_latest_history_row(client, api):
     api["/ajax.json"] = fixture("ajax.json")
     slug = "سکه-امامی-فروش-221"
